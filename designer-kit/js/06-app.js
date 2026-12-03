@@ -97,7 +97,11 @@ function foldWords(t, words){
   if (!has("msg") && tx("msg")){
     if (!tx("detail")) w.detail = tx("msg");
     else if (w.ready){
-      if (has("top") && !tx("top")){ w.top = tx("detail"); w.detail = tx("msg"); }
+      if (has("top") && !tx("top")){
+        // the shorter line wears the eyebrow; a long added line keeps the roomier detail slot, where it can wrap
+        if (tx("msg").length <= tx("detail").length) w.top = tx("msg");
+        else { w.top = tx("detail"); w.detail = tx("msg"); }
+      }
       else if ((tx("msg") + tx("detail")).length <= 24) w.detail = tx("msg") + " · " + tx("detail");
       else dropped = true;
     }
@@ -111,6 +115,16 @@ function foldWords(t, words){
 // stay full size (they cover the bottle's own label); only the artwork and words scale down.
 // Designs saved before this (no "safe" flag) still print full size, exactly as approved.
 const WRAP_WINDOW = { champagne: {w:400, h:262.5}, prosecco: {w:300, h:262.5}, mini: {w:200, h:162.5} };
+// A long added line like "Joy & Cheers, Colbasiuc Family" forced onto one line shrinks until it
+// is unreadable on small labels. Break it at its natural seam and print two larger lines instead.
+function splitDetail(v){
+  const seam = (ch, keep) => { const i = v.indexOf(ch); return i > 1 && i < v.length - 2 ? [v.slice(0, i + keep).trim(), v.slice(i + 1).trim()] : null; };
+  if (v.length >= 16){ const s = seam("·", 0) || seam(",", 1); if (s) return s; }
+  if (v.length >= 24){ let b = -1; const m = v.length / 2;
+    for (let j = 1; j < v.length - 1; j++) if (v[j] === " " && (b < 0 || Math.abs(j - m) < Math.abs(b - m))) b = j;
+    if (b > 0) return [v.slice(0, b), v.slice(b + 1)]; }
+  return null;
+}
 function labelMarkup(t, c, words){
   if (t.tint) c = t.tint(c);
   const bgRect = `<rect width="${W}" height="${H}" fill="${c.bg}"/>`;
@@ -131,7 +145,10 @@ function labelMarkup(t, c, words){
       ? (role === "script" ? (hd.script ? fs.scale : .74 * (hd.scale || 1)) : (hd.script ? 1.28 * fs.scale : (fs.dscale || 1) * (hd.scale || 1)))
       : (role === "script" ? fs.scale : role === "display" ? (fs.dscale || 1) : 1);
     const raw = z.size * S * k;
-    lines.push({z, v, role, ...o, size:n1(z.size < 20 ? sm(raw * 1.2) : raw), y:num(z.y, H)});
+    const line = {z, v, role, ...o, size:n1(z.size < 20 ? sm(raw * 1.2) : raw), y:num(z.y, H)};
+    const two = f.id === "detail" && splitDetail(v);
+    if (two) lines.push({...line, v:two[0]}, {...line, v:two[1]});
+    else lines.push(line);
   });
   if (t.flow !== false && lines.length){
     lines.sort((a, b) => a.y - b.y);   // stack top-to-bottom by zone position, so a design can place the note below the saying
