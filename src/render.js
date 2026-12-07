@@ -1,6 +1,7 @@
 // Turns a saved design into a PDF by running the real designer page in a headless browser.
 // The page's own code draws every label, so the PDF matches what the customer approved.
 import puppeteer from "puppeteer-core";
+import sharp from "sharp";
 import path from "node:path";
 import { pathToFileURL } from "node:url";
 import { fontCss } from "./fonts.js";
@@ -48,7 +49,54 @@ function assertSane(out) {
   }
   return out;
 }
+// A dense customer photo passes the designer's 3000px client cap at ~4 MB and then OOMs this
+// 512 MB instance: a mini sheet repeats the image 16 times and Chromium rasterizes tens of
+// megapixels into the PDF (#71892 took the whole service down). Print needs far less — the
+// largest photo window is about 5 in, ~1500 px at 300 dpi — so the copy that goes into the
+// render is shrunk here. The stored design keeps the customer's original untouched.
+const IMG_CAP = 1800, IMG_HEAVY = 1_000_000;
+async function renderCopy(design) {
+  if (!design || typeof design !== "object") return design;
+  let out = design;
+  for (const key of ["photo", "logo"]) {
+    const img = design[key], data = img && img.data;
+    if (!data || typeof data !== "string" || data.length < IMG_HEAVY) continue;
+    const m = /^data:image\/(jpeg|png|webp);base64,(.+)$/s.exec(data);
+    if (!m) continue;
+    try {
+      const buf = Buffer.from(m[2], "base64");
+      const sh = sharp(buf, { limitInputPixels: 400e6 });
+      const meta = await sh.metadata();
+      const long = Math.max(meta.width || 0, meta.height || 0);
+      const alpha = !!meta.hasAlpha;              // a logo's transparency must survive; photos re-encode as JPEG
+      const pipe = long > IMG_CAP ? sh.resize(meta.width >= meta.height ? { width: IMG_CAP } : { height: IMG_CAP }) : sh;
+      const outBuf = await (alpha ? pipe.png({ compressionLevel: 9 }) : pipe.jpeg({ quality: 82 })).toBuffer();
+      if (outBuf.length >= buf.length) continue;  // no win — render the original
+      const scale = long > IMG_CAP ? IMG_CAP / long : 1;
+      if (out === design) out = { ...design };
+      out[key] = {
+        ...img,
+        data: `data:image/${alpha ? "png" : "jpeg"};base64,` + outBuf.toString("base64"),
+        ...(img.w && img.h ? { w: Math.round(img.w * scale), h: Math.round(img.h * scale) } : {})
+      };
+      console.log(`render ${key} shrunk: ${(buf.length / 1e6).toFixed(1)} MB -> ${(outBuf.length / 1e6).toFixed(1)} MB${scale < 1 ? ` (${long}px -> ${IMG_CAP}px)` : ""}`);
+    } catch (err) { console.warn(`render ${key} shrink failed (${err.message}) — rendering the original`); }
+  }
+  return out;
+}
+// Gang items repeat the same design object (one per set), so each distinct design is shrunk once.
+async function shrinkArg(arg, gang) {
+  if (!gang) return renderCopy(arg);
+  const memo = new Map(), items = [];
+  for (const it of arg) {
+    let d = memo.get(it.design);
+    if (!d) { d = await renderCopy(it.design); memo.set(it.design, d); }
+    items.push(d === it.design ? it : { ...it, design: d });
+  }
+  return items;
+}
 async function renderOnce(arg, gang, opts) {
+  arg = await shrinkArg(arg, gang);
   try { return assertSane(await renderNow(arg, gang, opts)); }
   catch (err) {
     if (!err.rerender && !/timed out|protocol error|target closed|session closed|detached/i.test(String(err && err.message || err))) throw err;

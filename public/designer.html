@@ -3062,7 +3062,7 @@ function labelMarkup(t, c, words){
       : (role === "script" ? fs.scale : role === "display" ? (fs.dscale || 1) : 1);
     const raw = z.size * S * k;
     const line = {z, v, role, ...o, size:n1(z.size < 20 ? sm(raw * 1.2) : raw), y:num(z.y, H)};
-    const two = f.id === "detail" && splitDetail(v);
+    const two = t.flow !== false && f.id === "detail" && splitDetail(v);   // pinned layouts (flow:false, the photo templates) place lines at fixed spots, so a split pair would overlap (#71892)
     if (two) lines.push({...line, v:two[0]}, {...line, v:two[1]});
     else lines.push(line);
   });
