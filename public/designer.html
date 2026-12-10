@@ -2920,7 +2920,7 @@ const PRICES = {sheet:29, single:[10, 16, 21, 25]};
 const SHEET_PRICE = PRICES.sheet;
 const state = {
   age:50, rcounts:{}, mixAll:false, scopePicked:false, qty:1, single:0, want:"ready", hasReady:true, occKey:"", rall:false,
-  view:"label", wraps:[], lastWrap:"stripe", safe:true,
+  view:"label", wraps:[], lastWrap:"stripe", safe:true, tv:2, ts:0,
   font:"classic", logo:null, rights:false, photo:null, prights:false, photoPos:"YMid", photoX:50, photoY:50,
   path:"ready", rocc:"birthday", ritem:0, rmode:"one", rnote:"",
   size:"champagne", group:"weddings", sub:0, tpl:"garden",
@@ -3041,6 +3041,21 @@ function splitDetail(v){
     if (b > 0) return [v.slice(0, b), v.slice(b + 1)]; }
   return null;
 }
+/* Readable type (2026-12, designs carrying tv:2). Customers found mini prints too small to read (#71772:
+   a 3 pt line). New designs get: a 6 pt floor in print, long added lines broken in two, the words
+   grown further into the room the design has, and a customer text-size choice (state.ts). Designs
+   saved before this have no tv flag and still print exactly as approved. Everything here is plain
+   arithmetic on the words (no measuring), so the site preview and the print make the same choices. */
+const TSIZE = {"-1":.86, "0":1, "1":1.18, "2":1.36};
+function splitLong(l, maxW){
+  const v = l.v, est = l.size * v.length * ((l.upper ? .66 : l.script ? .4 : .5) + (l.ls || 0));
+  if (v.length < 14 || est <= maxW * 1.12) return null;
+  const seam = (ch, keep) => { const i = v.indexOf(ch); return i > 3 && i < v.length - 4 ? [v.slice(0, i + keep).trim(), v.slice(i + 1).trim()] : null; };
+  const nat = seam("·", 0) || seam(",", 1); if (nat) return nat;   // a natural break first, as splitDetail does
+  let b = -1; const m = v.length / 2;
+  for (let j = 2; j < v.length - 2; j++) if (v[j] === " " && (b < 0 || Math.abs(j - m) < Math.abs(b - m))) b = j;
+  return b > 0 ? [v.slice(0, b), v.slice(b + 1)] : null;
+}
 function labelMarkup(t, c, words){
   if (t.tint) c = t.tint(c);
   const bgRect = `<rect width="${W}" height="${H}" fill="${c.bg}"/>`;
@@ -3048,6 +3063,9 @@ function labelMarkup(t, c, words){
   words = foldWords(t, words).w;
   // Collect the lines that will print, then stack them with even spacing and center the stack in the design's text area.
   const fs = fontNow(), lines = [];
+  const win = state.safe && WRAP_WINDOW[state.size], wk = win ? Math.min(1, win.w / W, win.h / H) : 1;
+  let taller = false;   // readable type made the stack taller than the design planned for (a raised line, or a line broken in two)
+  const tv2 = state.tv === 2, tm = tv2 ? TSIZE[state.ts] || 1 : 1, MINU = 8.4 / wk;   // 8.4 units = 6 pt once the window scale is applied
   FIELDS.forEach(f => {
     const z = t.zones[f.id];
     let v = (words[f.id] || "").trim();
@@ -3061,14 +3079,19 @@ function labelMarkup(t, c, words){
       ? (role === "script" ? (hd.script ? fs.scale : .74 * (hd.scale || 1)) : (hd.script ? 1.28 * fs.scale : (fs.dscale || 1) * (hd.scale || 1)))
       : (role === "script" ? fs.scale : role === "display" ? (fs.dscale || 1) : 1);
     const raw = z.size * S * k;
-    const line = {z, v, role, ...o, size:n1(z.size < 20 ? sm(raw * 1.2) : raw), y:num(z.y, H)};
-    const two = t.flow !== false && f.id === "detail" && splitDetail(v);   // pinned layouts (flow:false, the photo templates) place lines at fixed spots, so a split pair would overlap (#71892)
-    if (two) lines.push({...line, v:two[0]}, {...line, v:two[1]});
+    const base = z.size < 20 ? sm(raw * 1.2) : raw;
+    const line = {z, v, role, ...o, size:n1(tv2 ? Math.max(base, t.flow !== false ? MINU : MINU * .8) : base), y:num(z.y, H)};
+    if (tv2 && line.size > n1(base)) taller = true;
+    // tv2 breaks a line only when it is too wide for its space, so a short date stays on one line
+    const two = t.flow === false ? null : tv2 ? (!isMain && splitLong(line, num(z.w, W))) : (f.id === "detail" && splitDetail(v));
+    //   // pinned layouts (flow:false, the photo templates) place lines at fixed spots, so a split pair would overlap (#71892)
+    if (two) taller = true;
+    if (two) lines.push({...line, v:two[0], pair:tv2 ? f.id : ""}, {...line, v:two[1], pair:tv2 ? f.id : ""});
     else lines.push(line);
   });
   if (t.flow !== false && lines.length){
     lines.sort((a, b) => a.y - b.y);   // stack top-to-bottom by zone position, so a design can place the note below the saying
-    const zs = FIELDS.filter(f => t.zones[f.id] && !(SMALL && f.id === "msg")).map(f => t.zones[f.id]).sort((a, b) => num(a.y, H) - num(b.y, H));
+    const zs = FIELDS.filter(f => t.zones[f.id] && !(SMALL && f.id === "msg" && !tv2)).map(f => t.zones[f.id]).sort((a, b) => num(a.y, H) - num(b.y, H));
     const top = num(zs[0].y, H) - .7 * zs[0].size * S, bot = num(zs[zs.length - 1].y, H) + .2 * zs[zs.length - 1].size * S;
     const asc = l => (l.script ? .84 : .72) * l.size, desc = l => l.upper ? .04 * l.size : (l.script ? .3 : .22) * l.size;
     const stack = () => { const ys = [0];
@@ -3076,18 +3099,22 @@ function labelMarkup(t, c, words){
       return ys; };
     const height = ys => ys[ys.length - 1] + desc(lines[lines.length - 1]) + asc(lines[0]);
     // grow the words to use the room the design has, up to 30% (long lines still shrink to fit their width)
-    const k = Math.max(1, Math.min(1.3, (bot - top) / height(stack())));
-    lines.forEach(l => l.size = n1(l.size * k));
+    const room = (bot - top) / height(stack());
+    let k = Math.max(1, Math.min(1.3, room));
+    if (tv2){ k = Math.max(taller && room < 1 ? Math.max(.82, room) : 1, Math.min(1.6, room)); k = tm <= 1 ? k * tm : Math.min(k * tm, Math.max(k, room * 1.22)); }
+    lines.forEach(l => l.size = n1(tv2 ? Math.max(l.size * k, Math.min(l.size, MINU)) : l.size * k));
     const ys = stack(), off = (top + bot) / 2 - (ys[ys.length - 1] + desc(lines[lines.length - 1]) - asc(lines[0])) / 2;
     lines.forEach((l, i) => l.y = ys[i] + off);
   }
+  else if (tv2 && tm !== 1) lines.forEach(l => l.size = n1(l.size * tm));
+  const fitW = z => { const w = num(z.w, W); return tv2 && state.ts > 0 ? Math.min(w * (1 + .1 * state.ts), Math.max(w, W * .86)) : w; };
   lines.forEach(l => {
     const z = l.z, style = l.ls ? ` style="letter-spacing:${l.ls}em"` : "";
     s += `<text x="${n1(z.x ? z.x() : W / 2)}" y="${n1(l.y)}" text-anchor="middle" font-family="${l.fam}" font-size="${l.size}"`
        + ` font-weight="${l.weight}"${l.italic ? ' font-style="italic"' : ""} fill="${c[z.fill || "ink"]}"`
-       + ` data-fit="${n1(num(z.w, W))}" data-size="${l.size}"${style}>${esc(l.v)}</text>`;
+       + ` data-fit="${n1(fitW(z))}" data-size="${l.size}"${tv2 ? ` data-min="${n1(MINU * .85)}"` : ""}${l.pair ? ` data-pair="${l.pair}"` : ""}${style}>${esc(l.v)}</text>`;
   });
-  const win = state.safe && WRAP_WINDOW[state.size], k = win ? Math.min(1, win.w / W, win.h / H) : 1;
+  const k = wk;
   if (k >= 1) return bgRect + s;
   return bgRect + `<g transform="translate(${n1(W * (1 - k) / 2)} ${n1(H * (1 - k) / 2)}) scale(${k.toFixed(4)})">${s}</g>`;
 }
@@ -3096,8 +3123,16 @@ function fit(svg){
     const max = +el.dataset.fit, base = +el.dataset.size;
     el.setAttribute("font-size", base);
     const len = el.getComputedTextLength();
-    if (len > max) el.setAttribute("font-size", Math.max(base * .24, base * max / len).toFixed(2));
+    if (len > max){
+      let fz = Math.max(base * .24, base * max / len); const min = +el.dataset.min || 0;
+      if (min && fz < min) fz = Math.max(fz, Math.min(min, base, base * W * .92 / len));   // readable floor; may run a little past its zone, never past the label
+      el.setAttribute("font-size", fz.toFixed(2));
+    }
   });
+  // the two halves of a broken line print at one size (the smaller of the two)
+  const pairs = {};
+  svg.querySelectorAll("text[data-pair]").forEach(el => { const k = el.dataset.pair; (pairs[k] = pairs[k] || []).push(el); });
+  Object.values(pairs).forEach(a => { for (let i = 0; i + 1 < a.length; i += 2){ const z = Math.min(+a[i].getAttribute("font-size"), +a[i + 1].getAttribute("font-size")); a[i].setAttribute("font-size", z); a[i + 1].setAttribute("font-size", z); } });
 }
 function screen(){
   const list = labels();
@@ -3225,6 +3260,22 @@ function buildFonts(){
   const opt = x => { const h = x.head, size = Math.round(h.script ? 26 * x.scale : 21 * (h.scale || 1));
     return `<button class="fontopt" data-id="${x.id}" aria-pressed="${x.id === state.font}"><span class="big" style="font-family:${h.font};font-size:${size}px;font-weight:${h.weight || 400};${h.italic ? "font-style:italic;" : ""}${h.ls ? `letter-spacing:${h.ls}em;` : ""}">${h.upper ? "CHEERS" : "Cheers"}</span><span class="small">${x.name}</span></button>`; };
   $("fonts").innerHTML = `<div class="psep">Script</div>` + FONT_STYLES.filter(x => x.head.script).map(opt).join("") + `<div class="psep">Not script</div>` + FONT_STYLES.filter(x => !x.head.script).map(opt).join("");
+}
+// Text size: four plain choices under the lettering styles. The box is made here so the page markup needs no change.
+function buildTsize(){
+  let box = $("tsizes");
+  if (!box){
+    const f = $("fonts"); if (!f) return;
+    f.insertAdjacentHTML("afterend", `<p class="hint tsz-h" style="margin-top:18px"><strong>Text size</strong> · Makes all the words on your label bigger or smaller. Watch your label change as you tap.</p><div class="chips" id="tsizes" role="group" aria-label="Text size"></div><p class="alert" id="tswarn" hidden aria-live="polite"></p>`);
+    box = $("tsizes");
+    box.addEventListener("click", e => { const b = e.target.closest(".chip"); if (b){ state.ts = +b.dataset.id; changed(); } });
+  }
+  box.innerHTML = [[-1, "Smaller"], [0, "Standard"], [1, "Larger"], [2, "Largest"]].map(x => chip(x[0], x[1], x[0] === state.ts)).join("");
+}
+function tsWarn(){
+  const el = $("tswarn"); if (!el) return;
+  const small = [...document.querySelectorAll("#preview text[data-min], #scene text[data-min]")].some(x => +x.getAttribute("font-size") < +x.dataset.min * .98);
+  el.hidden = !small; el.textContent = small ? "One of your lines is long, so it will print small. Shorten it to make it bigger." : "";
 }
 function buildPhoto(){
   const ph = state.photo;
@@ -3425,6 +3476,7 @@ const UI_DEPS = [   // in dependency order: sizes sets W/H, templates may reassi
   [() => buildReady(),     () => [state.rocc, state.rmode, state.age, state.size, state.qty, state.single, readyTotal(), !!(tplById(state.tpl) || {}).number].join("|")],
   [() => buildSwatches(),  () => [state.pal, state.custom, state.dark].join("|")],
   [() => buildFonts(),     () => state.font],
+  [() => buildTsize(),     () => state.ts],
   [() => buildModes(),     () => [state.mode, state.qty, state.single, state.size, state.mixAll, state.scopePicked, state.nameField, state.path, state.rmode].join("|")],
   [() => buildLogo(),      () => [state.logo && state.logo.url, state.rights].join("|")],
   [() => buildPhoto(),     () => [state.photo && state.photo.url, state.prights, state.photoPos, state.photoX, state.photoY].join("|")],
@@ -3460,10 +3512,10 @@ function render(){
   $("namenudge").hidden = !wantsName;
   $("preview").innerHTML = labelMarkup(t, c, pvWords);
   $("preview").style.touchAction = t.photo && state.photo ? "none" : "";   // a finger on the photo drags the crop, not the page
-  if (flat){ fit($("preview")); if (ghost) markGhost($("preview")); }
+  if (flat){ fit($("preview")); if (ghost) markGhost($("preview")); tsWarn(); }
   else {
     $("scene").innerHTML = sceneMarkup(labelMarkup(t, c, pvWords), W, H, state.view === "wrap" ? state.lastWrap : null, c.a, "m", state.size, 560);
-    fit($("scene")); if (ghost) markGhost($("scene"));
+    fit($("scene")); if (ghost) markGhost($("scene")); tsWarn();
     $("scenenote").textContent = state.view === "wrap" ? (state.lastWrap === "shot" && wrapShot && wrapShot.size === state.size ? wrapShot.title + ". Your label shows through the clear window." : "Example wrap. Your label shows through the clear window.") : "Your label goes right over the bottle's own label.";
   }
   LITE = true;
@@ -3605,7 +3657,7 @@ async function showWrap(w){
 /* ---------- hand-off to the store: save a design, restore it, and lay out its print pages ----------
    exportDesign() is what the storefront sends when the customer adds to cart.
    applyDesign() and printPages() are what the print service runs after the order is paid. */
-const DESIGN_KEYS = ["size","qty","group","sub","tpl","pal","custom","dark","font","path","want","rocc","ritem","rmode","rcounts","age","rnote","words","mode","mix","mixAll","names","nameField","photoPos","photoX","photoY","wraps","single","safe"];
+const DESIGN_KEYS = ["size","qty","group","sub","tpl","pal","custom","dark","font","path","want","rocc","ritem","rmode","rcounts","age","rnote","words","mode","mix","mixAll","names","nameField","photoPos","photoX","photoY","wraps","single","safe","tv","ts"];
 function exportDesign(){
   const d = {v:1};
   DESIGN_KEYS.forEach(k => d[k] = JSON.parse(JSON.stringify(state[k])));
@@ -3622,6 +3674,7 @@ function applyDesign(d){
   DESIGN_KEYS.forEach(k => { if (k in d) state[k] = JSON.parse(JSON.stringify(d[k])); });
   if (d.photoX == null){ state.photoX = 50; state.photoY = d.photoPos === "YMin" ? 0 : d.photoPos === "YMax" ? 100 : 50; }   // designs saved before free placement
   state.safe = "safe" in d ? !!d.safe : false;   // designs approved before the wrap windows print full size, as approved
+  state.tv = d.tv === 2 ? 2 : 1; state.ts = d.tv === 2 ? Math.max(-1, Math.min(2, Math.round(+d.ts || 0))) : 0;   // designs approved before readable type print as approved
   state.single = Math.max(0, Math.min(PRICES.single.length, +d.single || 0)); if (state.single) state.qty = 1;
   state.logo = d.logo ? {...d.logo, url:d.logo.data} : null; state.rights = !!d.logo;
   state.photo = d.photo ? {...d.photo, url:d.photo.data} : null; state.prights = !!d.photo;
