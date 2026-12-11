@@ -24,6 +24,9 @@ const ALLOWED_ORIGINS = (process.env.ALLOWED_ORIGINS || "").split(",").map(s => 
 const WEBHOOK_SECRET = process.env.SHOPIFY_WEBHOOK_SECRET || "";
 const ADMIN_KEY = process.env.ADMIN_KEY || "";                // protects the test links below
 const DESIGN_PROP = process.env.DESIGN_PROPERTY || "_design_id";
+// A label product bought with no saved design (order #72548: "Buy again" from the account page
+// rebuilds the cart from product + quantity and drops the design). Matched on the line title.
+const LABEL_TITLE = new RegExp(process.env.LABEL_TITLE_PATTERN || "custom\\b.*\\blabel", "i");
 
 app.get("/health", (req, res) => { warmUp(); res.json({ ok: true, shopify: shopifyReady() }); });
 
@@ -122,8 +125,15 @@ async function handlePaidOrder(order) {
   }
   const lines = (order.line_items || []).map(li => ({ li, designId: (li.properties || []).find(p => p.name === DESIGN_PROP)?.value })).filter(x => x.designId);
   console.log(`order notice accepted: ${order.name || order.id || "(test)"}, ${lines.length} label line(s)`);
-  if (!lines.length) return;
   const orderGid = order.admin_graphql_api_id;
+  // Label lines with nothing to print: without this the order looks normal and ships without labels.
+  for (const li of order.line_items || []) {
+    if (!LABEL_TITLE.test(li.title || "") || (li.properties || []).some(p => p.name === DESIGN_PROP && p.value)) continue;
+    if (await isDone(`${order.id}_${li.id}`)) continue;          // a design was assigned by hand (/assign)
+    console.warn(`order ${order.name || order.id}: "${li.title}" has no design`);
+    if (orderGid) await flagOrder(orderGid, `${li.quantity || 1} x ${li.title}${li.variant_title ? " (" + li.variant_title + ")" : ""} was ordered with NO design, so there is nothing to print. Usually a "Buy again" from an earlier order: find that order's design and use /assign, or ask the customer.`, order.note || "").catch(e => console.error("could not flag", e.message));
+  }
+  if (!lines.length) return;
   const files = [], failed = [];
   for (const { li, designId } of lines) {
     const key = `${order.id}_${li.id}`;
@@ -220,6 +230,20 @@ app.get("/rebake/:name", admin, safe(async (req, res) => {
   if (!redone.length) return res.json({ order: order.name, rebaked: [], fitted, note: "No full-sheet label lines to re-render (singles always print fresh from /batch)." });
   await withOrderLock(order.id, () => handlePaidOrder(order));
   res.json({ order: order.name, rebaked: redone, fitted, note: "Fresh PDFs are attached to the order; the old links were replaced." });
+}));
+// /assign/<order#>?line=<line item id>&design=<design id>&key=… — give a design-less label line a
+// saved design (a reorder of an earlier label), then run it like any paid order: render, attach,
+// queue singles. With no line/design it lists the order's lines so the ids can be read off.
+app.get("/assign/:number", admin, safe(async (req, res) => {
+  const order = await fetchOrder(req.params.number);
+  if (!order) return res.status(404).json({ error: "Order not found." });
+  const li = order.line_items.find(l => String(l.id) === String(req.query.line || ""));
+  if (!li || !req.query.design) return res.json({ order: order.name, lines: order.line_items.map(l => ({ line: l.id, title: l.title, variant: l.variant_title, quantity: l.quantity, design: (l.properties.find(p => p.name === DESIGN_PROP) || {}).value || null })) });
+  if (li.properties.some(p => p.name === DESIGN_PROP && p.value)) return res.status(400).json({ error: "That line already has a design." });
+  if (!(await loadDesign(String(req.query.design)))) return res.status(404).json({ error: "Design not found." });
+  li.properties.push({ name: DESIGN_PROP, value: String(req.query.design) });
+  await withOrderLock(order.id, () => handlePaidOrder(order));
+  res.json({ order: order.name, line: li.id, design: req.query.design, done: await isDone(`${order.id}_${li.id}`) });
 }));
 app.get("/log", admin, (req, res) => res.type("text/plain").send(LOG.join("\n") || "(empty since boot)"));
 app.get("/designs/:id.json", admin, safe(async (req, res) => {   // rescue hatch: pull a design to render elsewhere
