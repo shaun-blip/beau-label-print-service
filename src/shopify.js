@@ -88,6 +88,52 @@ export async function uploadPdf(filename, buffer) {
   throw new Error("The PDF was uploaded but its link was not ready in time.");
 }
 
+// Uploads a picture to the store's Files (the customer gallery) and returns its public link and file id.
+export async function uploadImage(filename, buffer, alt = "") {
+  const staged = await gql(`mutation($input:[StagedUploadInput!]!){ stagedUploadsCreate(input:$input){
+      stagedTargets{ url resourceUrl parameters{ name value } } userErrors{ field message } } }`,
+    { input: [{ resource: "IMAGE", filename, mimeType: "image/jpeg", httpMethod: "POST", fileSize: String(buffer.length) }] });
+  userErrors(staged.stagedUploadsCreate, "Could not reserve the upload");
+  const target = staged.stagedUploadsCreate.stagedTargets[0];
+  const form = new FormData();
+  target.parameters.forEach(p => form.append(p.name, p.value));
+  form.append("file", new Blob([buffer], { type: "image/jpeg" }), filename);
+  const up = await fetch(target.url, { method: "POST", body: form });
+  if (!up.ok) throw new Error("Upload failed with status " + up.status);
+  const created = await gql(`mutation($files:[FileCreateInput!]!){ fileCreate(files:$files){
+      files{ id fileStatus } userErrors{ field message } } }`,
+    { files: [{ originalSource: target.resourceUrl, contentType: "IMAGE", alt }] });
+  userErrors(created.fileCreate, "Could not register the picture");
+  const fileId = created.fileCreate.files[0].id;
+  for (let i = 0; i < 20; i++) {
+    const data = await gql(`query($id:ID!){ node(id:$id){ ... on MediaImage { fileStatus image{ url } } } }`, { id: fileId });
+    if (data.node?.fileStatus === "READY" && data.node.image?.url) return { url: data.node.image.url, fileId };
+    if (data.node?.fileStatus === "FAILED") throw new Error("Shopify could not process the picture.");
+    await new Promise(r => setTimeout(r, 1500));
+  }
+  throw new Error("The picture was uploaded but its link was not ready in time.");
+}
+export async function deleteFile(fileId) {
+  const d = await gql(`mutation($ids:[ID!]!){ fileDelete(fileIds:$ids){ userErrors{ field message } } }`, { ids: [fileId] });
+  userErrors(d.fileDelete, "Could not delete the file");
+}
+// Product search for the gallery review page: active products whose title matches what was typed.
+export async function searchProducts(text) {
+  const words = String(text).replace(/[^\p{L}\p{N}\s&'-]/gu, " ").trim().split(/\s+/).filter(Boolean).slice(0, 6);
+  if (!words.length) return [];
+  const query = words.map(w => `title:${w.replace(/'/g, "")}*`).join(" AND ") + " AND status:active";
+  const d = await gql(`query($q:String!){ products(first:8, query:$q){ nodes{ title handle featuredImage{ url } } } }`, { q: query });
+  return (d.products?.nodes || []).map(n => ({ title: n.title, handle: n.handle, image: n.featuredImage?.url || "" }));
+}
+// Saves a small piece of data on the store itself, where the theme can read it (shop.metafields.<namespace>.<key>).
+let shopGid = null;
+export async function setShopJson(namespace, key, value) {
+  if (!shopGid) shopGid = (await gql(`{ shop{ id } }`)).shop.id;
+  const d = await gql(`mutation($m:[MetafieldsSetInput!]!){ metafieldsSet(metafields:$m){ userErrors{ field message } } }`,
+    { m: [{ ownerId: shopGid, namespace, key, type: "json", value: JSON.stringify(value) }] });
+  userErrors(d.metafieldsSet, "Could not save to the store");
+}
+
 // Puts the print files on the order: a metafield staff can click, a tag for filtering, and a line in the order note.
 // The three writes are tried independently, so one failing never hides the others; errors are reported together.
 export async function attachToOrder(orderGid, files, existingNote = "") {

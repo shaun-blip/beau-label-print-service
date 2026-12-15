@@ -2,6 +2,7 @@ import express from "express";
 import crypto from "node:crypto";
 import { saveDesign, loadDesign, markDone, isDone, saveTodo, clearTodo, listTodos, debugState, queueSingle, listSingles, clearSingles, listDone, clearDone, overwriteDesign, removeSingles, restoreSingle, listRemoved, listPrinted, getOpened, markOpened } from "./store.js";
 import { renderDesign, renderGang, checkDesign, warmUp } from "./render.js";
+import { mountGallery } from "./gallery.js";
 import { shopifyReady, uploadPdf, attachToOrder, flagOrder, appInfo, fetchOrder } from "./shopify.js";
 
 const app = express();
@@ -413,6 +414,9 @@ app.post("/batch/:size/done", admin, safe(async (req, res) => {
   const n = await clearSingles(req.params.size, req.query.upto || new Date().toISOString());
   res.send(page(`<h1>Cleared</h1><p>${n} order line${n === 1 ? "" : "s"} cleared for ${SIZE_NAMES[req.params.size] || req.params.size}.</p><a class="b" href="/batch?key=${encodeURIComponent(req.query.key)}">Back</a>`));
 }));
+
+// ---------- 4. the customer gallery (see gallery.js) ----------
+mountGallery(app, { admin, safe, cors });
 
 // Last-resort guards: log instead of dying, so one bad request can never take the service down.
 process.on("unhandledRejection", err => console.error("unhandled rejection", err));

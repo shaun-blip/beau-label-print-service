@@ -117,6 +117,51 @@ export function renderGang(items, opts = {}) {
   queue = job.catch(() => {});
   return job;
 }
+// A picture of one finished label, for the customer gallery (see gallery.js). It waits its turn in
+// the same queue as the PDFs, so it can never run beside a print render on the small instance.
+export function previewDesign(design) {
+  const job = queue.then(async () => previewNow(await renderCopy(design)));
+  queue = job.catch(() => {});
+  return job;
+}
+async function previewNow(design) {
+  const browser = await getBrowser();
+  const page = await browser.newPage();
+  try {
+    await page.setViewport({ width: 900, height: 1100, deviceScaleFactor: 2 });
+    await openDesigner(page);
+    await page.evaluate(async () => { await Promise.race([document.fonts.ready, new Promise(r => setTimeout(r, 12000))]); });
+    // The flat label, with the first set of wording and no "your name here" placeholder.
+    await page.evaluate(d => { applyDesign(d); state.view = "label"; state.sel = 0; state.nameSkip = true; render(); }, design);
+    await page.evaluate(async () => {
+      const svg = document.getElementById("preview"), store = document.querySelector("body > svg"), targets = new Set(svg.querySelectorAll("image"));
+      for (const id of new Set((svg.innerHTML.match(/#(?:art|xm)-[\w-]+/g) || []).map(s => s.slice(1)))) {
+        const el = store && store.querySelector(`[id="${CSS.escape(id)}"]`);
+        if (!el) continue;
+        if (el.matches("image")) targets.add(el);
+        el.querySelectorAll("image").forEach(i => targets.add(i));
+      }
+      await Promise.all([...targets].map(el => {
+        if (el.dataset && el.dataset.href && !el.getAttribute("href")) el.setAttribute("href", el.dataset.href);
+        const href = el.getAttribute("href");
+        if (!href || href.startsWith("data:")) return null;
+        const i = new Image(); i.src = href;
+        return i.decode().catch(() => null);
+      }));
+      await document.fonts.ready;
+      // Only the label itself: everything else on the page is hidden, and the label sits on white.
+      const css = document.createElement("style");
+      css.textContent = "body>*{visibility:hidden!important}#preview{visibility:visible!important;position:fixed!important;left:0;top:0;width:800px!important;height:auto!important;max-width:none!important;max-height:none!important;background:#fff;z-index:99999;border-radius:0!important;box-shadow:none!important}";
+      document.head.appendChild(css);
+      await new Promise(r => requestAnimationFrame(() => requestAnimationFrame(r)));
+    });
+    const el = await page.$("#preview");
+    const png = await el.screenshot({ type: "png" });
+    return Buffer.from(png);
+  } finally {
+    await page.close().catch(() => {});
+  }
+}
 // The pick list: which positions on which sheet belong to which order. Positions count left to right, top to bottom.
 function pickList(out) {
   const W = out.widthIn * 100, H = out.heightIn * 100, runs = [];
