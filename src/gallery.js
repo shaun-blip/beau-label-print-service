@@ -59,19 +59,27 @@ async function addEntry(entry, jpg) {
 // The approved list, newest first, as the homepage reads it.
 const publicItems = list => list.filter(e => e.status === "approved" && e.url)
   .sort((a, b) => (b.approvedAt || "").localeCompare(a.approvedAt || ""))
-  .map(e => ({ id: e.id, url: e.url, w: e.w, h: e.h, name: e.name, caption: e.caption || "", kind: e.kind, ...(e.product ? { product: e.product } : {}) }));
+  .map(e => ({ id: e.id, url: e.url, w: e.w, h: e.h, name: e.name, caption: e.caption || "", kind: e.kind, ...(prods(e).length ? { products: prods(e), product: prods(e)[0] } : {}) }));
 
-// The product the owner linked to a picture, as it arrives from the review page's form.
-function productFrom(body) {
-  const handle = String(body.product_handle || "").trim().slice(0, 255), title = clean(body.product_title, 255);
-  return handle && !/[\s"'<>\/?#]/.test(handle) ? { handle, title } : null;
+// The products the owner linked to a picture (a wrap, a label, a bow...). Older entries hold a single `product`.
+const MAX_PRODUCTS = 6;
+const prods = e => Array.isArray(e.products) ? e.products : e.product ? [e.product] : [];
+const many = v => v == null ? [] : Array.isArray(v) ? v : [v];
+// ...as they arrive from the review page's form: one product_handle / product_title pair per product.
+function productsFrom(body) {
+  const handles = many(body.product_handle), titles = many(body.product_title), out = [];
+  handles.forEach((h, i) => {
+    const handle = String(h || "").trim().slice(0, 255), title = clean(titles[i], 255);
+    if (handle && !/[\s"'<>\/?#]/.test(handle) && !out.some(p => p.handle === handle) && out.length < MAX_PRODUCTS) out.push({ handle, title });
+  });
+  return out;
 }
 // The type-to-search product box on the review page. `e` is the entry it belongs to.
-const picker = e => `<div class="pick" data-pick><label>Linked product <i>(optional)</i>
-      <input type="search" data-q placeholder="Start typing a product name" autocomplete="off"${e.product ? " hidden" : ""}></label>
+const chip = p => `<div class="chosen"><span>${escH(p.title || p.handle)}</span><button type="button" data-clear>Remove</button><input type="hidden" name="product_handle" value="${escH(p.handle)}"><input type="hidden" name="product_title" value="${escH(p.title || "")}"></div>`;
+const picker = e => `<div class="pick" data-pick><label>Linked products <i>(optional, up to ${MAX_PRODUCTS})</i>
+      <input type="search" data-q placeholder="Start typing a product name" autocomplete="off"></label>
       <div class="res" data-res hidden></div>
-      <div class="chosen" data-chosen${e.product ? "" : " hidden"}><span data-title>${e.product ? escH(e.product.title || e.product.handle) : ""}</span><button type="button" data-clear>Remove</button></div>
-      <input type="hidden" name="product_handle" value="${e.product ? escH(e.product.handle) : ""}"><input type="hidden" name="product_title" value="${e.product ? escH(e.product.title || "") : ""}"></div>`;
+      <div data-list>${prods(e).map(chip).join("")}</div></div>`;
 let publishError = "";
 async function publish() {
   const items = publicItems(await readIndex()).slice(0, PUBLISH_MAX);
@@ -174,12 +182,21 @@ ${pending.length ? pending.map(card).join("") : "<p>Nothing waiting. You're all 
 (function(){
   var KEY = ${JSON.stringify(String(req.query.key))};
   document.querySelectorAll("[data-pick]").forEach(function(box){
-    var q = box.querySelector("[data-q]"), res = box.querySelector("[data-res]"), chosen = box.querySelector("[data-chosen]");
-    var h = box.querySelector("[name=product_handle]"), t = box.querySelector("[name=product_title]"), save = box.parentNode.querySelector("[data-save]");
+    var q = box.querySelector("[data-q]"), res = box.querySelector("[data-res]"), list = box.querySelector("[data-list]"), save = box.parentNode.querySelector("[data-save]");
     var timer = null, seq = 0;
     function changed(){ if (save) save.hidden = false; }
-    function pick(p){ h.value = p.handle; t.value = p.title; chosen.querySelector("[data-title]").textContent = p.title; chosen.hidden = false; q.hidden = true; q.value = ""; res.hidden = true; changed(); }
-    box.querySelector("[data-clear]").addEventListener("click", function(){ h.value = ""; t.value = ""; chosen.hidden = true; q.hidden = false; q.focus(); changed(); });
+    function hidden(name, value){ var i = document.createElement("input"); i.type = "hidden"; i.name = name; i.value = value; return i; }
+    function pick(p){
+      q.value = ""; res.hidden = true;
+      var have = [].map.call(list.querySelectorAll("[name=product_handle]"), function(i){ return i.value; });
+      if (have.indexOf(p.handle) >= 0 || have.length >= ${MAX_PRODUCTS}) return;
+      var c = document.createElement("div"); c.className = "chosen";
+      var t = document.createElement("span"); t.textContent = p.title; c.appendChild(t);
+      var x = document.createElement("button"); x.type = "button"; x.setAttribute("data-clear", ""); x.textContent = "Remove"; c.appendChild(x);
+      c.appendChild(hidden("product_handle", p.handle)); c.appendChild(hidden("product_title", p.title));
+      list.appendChild(c); changed(); q.focus();
+    }
+    list.addEventListener("click", function(e){ var x = e.target.closest("[data-clear]"); if (x){ x.parentNode.remove(); changed(); } });
     q.addEventListener("keydown", function(e){ if (e.key === "Enter") e.preventDefault(); });   // Enter must not approve by accident
     q.addEventListener("input", function(){
       clearTimeout(timer); var text = q.value.trim(), mine = ++seq;
@@ -219,23 +236,23 @@ ${pending.length ? pending.map(card).join("") : "<p>Nothing waiting. You're all 
   app.post("/gallery/:id/approve", admin, form, safe(async (req, res) => {
     const id = req.params.id, e = (await readIndex()).find(x => x.id === id);
     if (!e || e.status !== "pending") return back(req, res);
-    const name = clean(req.body.name, 40) || e.name, caption = clean(req.body.caption, 140), product = productFrom(req.body);
+    const name = clean(req.body.name, 40) || e.name, caption = clean(req.body.caption, 140), products = productsFrom(req.body);
     let url = `${process.env.BASE || req.protocol + "://" + req.get("host")}/gallery/p/${id}.jpg`, fileId = null;
     if (shopifyReady()) {                                               // the picture moves to the store's own Files, so the homepage loads it like any product photo
       const up = await uploadImage(`gallery-${id}.jpg`, await fs.readFile(imgFile(id)), `${name}'s Beau Bottles`);
       url = up.url; fileId = up.fileId;
     }
-    await mutate(list => { const x = list.find(y => y.id === id); if (x) Object.assign(x, { status: "approved", approvedAt: new Date().toISOString(), name, caption, url, fileId, product }); });
+    await mutate(list => { const x = list.find(y => y.id === id); if (x) Object.assign(x, { status: "approved", approvedAt: new Date().toISOString(), name, caption, url, fileId, products }); });
     if (fileId) await fs.unlink(imgFile(id)).catch(() => {});
     console.log(`gallery: approved ${id}`);
     await publish();
     back(req, res);
   }));
-  // Add, change or remove the linked product on a picture that is already on the site.
+  // Add, change or remove the linked products on a picture that is already on the site.
   app.post("/gallery/:id/link", admin, form, safe(async (req, res) => {
-    const id = req.params.id, product = productFrom(req.body);
-    const hit = await mutate(list => { const x = list.find(y => y.id === id && y.status === "approved"); if (x) x.product = product; return !!x; });
-    if (hit) { console.log(`gallery: ${id} linked to ${product ? product.handle : "nothing"}`); await publish(); }
+    const id = req.params.id, products = productsFrom(req.body);
+    const hit = await mutate(list => { const x = list.find(y => y.id === id && y.status === "approved"); if (x) { x.products = products; delete x.product; } return !!x; });
+    if (hit) { console.log(`gallery: ${id} linked to ${products.map(p => p.handle).join(", ") || "nothing"}`); await publish(); }
     back(req, res);
   }));
   app.post("/gallery/:id/deny", admin, form, safe(async (req, res) => {
